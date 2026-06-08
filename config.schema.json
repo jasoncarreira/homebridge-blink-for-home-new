@@ -128,6 +128,12 @@
                 "description": "Privacy-Mode prevents thumbnails from refreshing when the Security-System is not armed. Disabling this switch will globally disable privacy-mode on all cameras.",
                 "type": "boolean"
             },
+            "cameras-active-when-disarmed": {
+                "title": "Keep cameras active in HomeKit when disarmed",
+                "placeholder": false,
+                "description": "By default every camera is reported as \"disabled\" in the Home app whenever the system is disarmed. Enable this to instead reflect each camera's own motion-enabled state, so disarming no longer greys out the cameras.",
+                "type": "boolean"
+            },
             "enable-liveview": {
                 "title": "Enable LiveView when clicking on a camera feed (experimental)",
                 "placeholder": false,
@@ -245,6 +251,7 @@
                 "hide-manual-arm-switch",
                 "hide-enabled-switch",
                 "hide-privacy-switch",
+                "cameras-active-when-disarmed",
                 "disable-thumbnail-refresh",
                 "hide-temperature-sensor",
                 "enable-liveview"

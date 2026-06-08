@@ -22,6 +22,7 @@ const DEFAULT_OPTIONS = {
     noTemperatureSensor: false,
     noEnabledSwitch: false,
     noPrivacySwitch: false,
+    camerasActiveWhenDisarmed: false,
     liveView: true,
     noThumbnailRefresh: false,
     cameraThumbnailRefreshSeconds: Blink.THUMBNAIL_TTL,
@@ -381,7 +382,13 @@ class BlinkCameraHAP extends BlinkCamera {
         // this.bindCharacteristic(cameraMode, Characteristic.PeriodicSnapshotsActive,
         //     'PeriodicSnapshotsActive', () => this.privacyMode);
         this.bindCharacteristic(cameraMode, Characteristic.ManuallyDisabled,
-            'ManuallyDisabled', () => !this.network.armed, null, BlinkDeviceHAP.formatBoolean);
+            'ManuallyDisabled',
+            // By default a camera is reported "disabled" in HomeKit whenever the system is
+            // disarmed, which greys out every camera in the Home app. With
+            // cameras-active-when-disarmed enabled, reflect the camera's own motion-enabled
+            // state instead, so the cameras stay viewable regardless of the arm state.
+            () => (this.blink?.config?.camerasActiveWhenDisarmed ? !this.enabled : !this.network.armed),
+            null, BlinkDeviceHAP.formatBoolean);
 
         // const cameraStream = this.accessory.getService(Service.CameraRTPStreamManagement);
         // this.bindCharacteristic(cameraStream, Characteristic.Active,
@@ -480,6 +487,7 @@ class BlinkHAP extends Blink {
         checkValue('hide-temperature-sensor', 'noTemperatureSensor');
         checkValue('hide-enabled-switch', 'noEnabledSwitch');
         checkValue('hide-privacy-switch', 'noPrivacySwitch');
+        checkValue('cameras-active-when-disarmed', 'camerasActiveWhenDisarmed');
         checkValue('enable-liveview', 'liveView');
         checkValue('disable-thumbnail-refresh', 'noThumbnailRefresh');
         checkValue('camera-thumbnail-refresh-seconds', 'snapshotSeconds', Number);
