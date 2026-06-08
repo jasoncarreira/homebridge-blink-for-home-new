@@ -5,6 +5,9 @@ const BlinkAPI = require('../src/blink-api');
 const { randomUUID } = require('crypto');
 
 const REFRESH_ENDPOINT = 'https://api.oauth.blink.com/oauth/token';
+// Holds the in-progress OAuth v2 session between the initial "Login & Fetch Tokens" call
+// (which triggers 2FA) and the follow-up call carrying the PIN. Keyed by lowercased username.
+const PENDING_LOGINS = new Map();
 const DEFAULT_SCOPE = 'client offline_access';
 const DEFAULT_CLIENT_ID = 'ios';
 const DEFAULT_CLIENT_SECRET = 'cBl6zzw1bYw3mjKwHnGXcgZEnKQS68EX';
@@ -275,70 +278,54 @@ class PluginUiServer extends HomebridgePluginUiServer {
             throw new Error('Blink username and password are required to request new tokens.');
         }
 
-        const pin = normalizeString(payload.pin);
-        const otp = normalizeString(payload.otp || payload.twoFactorCode || payload.twoFactorToken);
+        const pin = normalizeString(payload.pin)
+            || normalizeString(payload.otp || payload.twoFactorCode || payload.twoFactorToken);
         let hardwareId = normalizeString(payload.hardwareId || payload.hardware_id);
-        const refreshToken = normalizeString(payload.refreshToken || payload.refresh_token);
-        const accessToken = normalizeString(payload.accessToken || payload.access_token);
-        const tokenExpiresAt = payload.tokenExpiresAt ?? payload.expires_at ?? null;
-
         const clientUUID = hardwareId || normalizeString(payload.clientUUID) || randomUUID().toUpperCase();
         if (!hardwareId) hardwareId = clientUUID;
+        const key = username.toLowerCase();
 
-        const authOverrides = {
-            clientUUID,
-            hardwareId,
-            email: username,
-            password,
+        const toResult = (api) => {
+            const bundle = api.getOAuthBundle();
+            if (!bundle || !bundle.access_token) {
+                throw new Error('Blink did not return a valid access token. Verify your credentials and 2FA information.');
+            }
+            const responseHeaders = bundle.headers || null;
+            const tokens = mergeHeaderFields({ ...bundle }, responseHeaders || {});
+            if (!tokens.hardware_id) tokens.hardware_id = hardwareId;
+            if (!tokens.oauth_client_id) tokens.oauth_client_id = DEFAULT_CLIENT_ID;
+            return { status: 'ok', tokens, headers: responseHeaders };
         };
-        if (pin) authOverrides.pin = pin;
-        if (otp) authOverrides.otp = otp;
-        if (refreshToken) authOverrides.refreshToken = refreshToken;
-        if (accessToken) authOverrides.accessToken = accessToken;
-        if (tokenExpiresAt) authOverrides.expires_at = tokenExpiresAt;
 
-        const api = new BlinkAPI(clientUUID, authOverrides);
-        let session;
+        // Phase 2: a PIN was supplied and we have a pending 2FA session — complete it.
+        const pending = PENDING_LOGINS.get(key);
+        if (pin && pending) {
+            try {
+                await pending.api.completeOAuthV2TwoFactor(pending.state, pin, null, false);
+            } catch (err) {
+                PENDING_LOGINS.delete(key);
+                throw new Error(err?.message || 'Two-factor verification failed. Request a new code and try again.');
+            }
+            const result = toResult(pending.api);
+            PENDING_LOGINS.delete(key);
+            return result;
+        }
+
+        // Phase 1: start a fresh login (refresh-token path if one was saved, else PKCE flow).
+        const api = new BlinkAPI(clientUUID, { clientUUID, hardwareId, email: username, password });
         try {
-            session = await api.login(true, null, false);
+            await api.login(true, null, false);
         } catch (err) {
+            if (err && err.oauthState) {
+                PENDING_LOGINS.set(key, { api, state: err.oauthState, ts: Date.now() });
+                return {
+                    status: '2fa-required',
+                    message: err.message || 'Two-factor verification required. Check your phone for the PIN.',
+                };
+            }
             throw new Error(err?.message || 'Blink authentication failed. Check credentials and 2FA inputs.');
         }
-
-        const bundle = api.getOAuthBundle();
-        const requiresTwoFactor = session?.tsv_state
-            || session?.account?.client_verification_required
-            || session?.account?.verification_required
-            || session?.account?.phone_verification_required
-            || session?.verification?.phone?.required
-            || session?.verification?.email?.required;
-
-        if (requiresTwoFactor && (!bundle || !bundle.access_token)) {
-            const phoneHint = session?.phone?.number
-                || (session?.phone?.last_4_digits ? `•••• ${session.phone.last_4_digits}` : null);
-            const message = phoneHint
-                ? `Two-factor verification required. Check ${phoneHint} for the PIN.`
-                : 'Two-factor verification required. Check your phone for the PIN.';
-            return {
-                status: '2fa-required',
-                message,
-                headers: session?.headers || session?.token_headers || null,
-                raw: session,
-            };
-        }
-
-        if (!bundle || !bundle.access_token) {
-            throw new Error('Blink did not return a valid access token. Verify your credentials and 2FA information.');
-        }
-
-        const responseHeaders = session?.headers || session?.token_headers || bundle.headers || null;
-
-        return {
-            status: 'ok',
-            tokens: mergeHeaderFields({ ...bundle }, responseHeaders || {}),
-            headers: responseHeaders,
-            raw: session,
-        };
+        return toResult(api);
     }
 }
 

@@ -44,6 +44,71 @@ const buildRestBaseUrl = (region = 'prod') => {
     return `https://${shard}.${BLINK_API_HOST}`;
 };
 
+// --- OAuth v2 (Authorization Code + PKCE) ---
+// Blink retired the legacy grant_type=password flow (it now returns 426 "An app update is
+// required" / "unsupported_grant_type"). The current app authenticates via an Authorization
+// Code + PKCE flow. The endpoints/params below mirror the maintained blinkpy library
+// (fronzbot/blinkpy) and were verified against the live Blink API.
+const OAUTH_V2 = {
+    AUTHORIZE_URL: `${OAUTH_BASE_URL}/oauth/v2/authorize`,
+    SIGNIN_URL: `${OAUTH_BASE_URL}/oauth/v2/signin`,
+    TFA_VERIFY_URL: `${OAUTH_BASE_URL}/oauth/v2/2fa/verify`,
+    TOKEN_URL: `${OAUTH_BASE_URL}/oauth/token`,
+    CLIENT_ID: 'ios',
+    REDIRECT_URI: 'immedia-blink://applinks.blink.com/signin/callback',
+    SCOPE: 'client',
+    APP_VERSION: '50.1',
+    WEB_UA: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Mobile/15E148 Safari/604.1',
+    TOKEN_UA: 'Blink/2511191620 CFNetwork/3860.200.71 Darwin/25.1.0',
+};
+
+function oauthB64Url(buf) {
+    return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function oauthGeneratePkce() {
+    const verifier = oauthB64Url(crypto.randomBytes(32));
+    const challenge = oauthB64Url(crypto.createHash('sha256').update(verifier).digest());
+    return {verifier, challenge};
+}
+function oauthCookieHeader(jar) {
+    return Object.entries(jar).map(([k, v]) => `${k}=${v}`).join('; ');
+}
+function oauthCollectCookies(jar, res) {
+    const set = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
+    for (const c of set) {
+        const first = c.split(';')[0];
+        const eq = first.indexOf('=');
+        if (eq > 0) jar[first.slice(0, eq).trim()] = first.slice(eq + 1).trim();
+    }
+}
+// The OAuth v2 web flow relies on a persistent cookie jar across authorize/signin/2fa and on
+// reading 3xx Location headers, which the cached/JSON `_request` path does not handle — so it
+// uses the global fetch directly with manual redirect handling.
+async function oauthFetch(jar, url, {method = 'GET', headers = {}, body = null, follow = false} = {}) {
+    let current = url;
+    let hops = 0;
+    for (;;) {
+        const h = {...headers};
+        const cookie = oauthCookieHeader(jar);
+        if (cookie) h.Cookie = cookie;
+        const res = await fetch(current, {method, headers: h, body, redirect: 'manual'});
+        oauthCollectCookies(jar, res);
+        const loc = res.headers.get('location');
+        const is3xx = res.status >= 300 && res.status < 400;
+        if (follow && is3xx && loc && hops < 10) {
+            const next = new URL(loc, current);
+            if (next.protocol === 'http:' || next.protocol === 'https:') {
+                current = next.toString();
+                method = 'GET';
+                body = null;
+                hops++;
+                continue;
+            }
+        }
+        return res;
+    }
+}
+
 /* eslint-disable */
 /**
  * https://github.com/MattTW/BlinkMonitorProtocol
@@ -563,21 +628,199 @@ class BlinkAPI {
      *
      **/
 
+    // --- OAuth v2 Authorization Code + PKCE flow (see OAUTH_V2 above) ---
+
+    async _oauthV2Authorize(jar, hardwareId, challenge) {
+        const params = new URLSearchParams({
+            app_brand: 'blink',
+            app_version: OAUTH_V2.APP_VERSION,
+            client_id: OAUTH_V2.CLIENT_ID,
+            code_challenge: challenge,
+            code_challenge_method: 'S256',
+            device_brand: 'Apple',
+            device_model: 'iPhone16,1',
+            device_os_version: '26.1',
+            hardware_id: hardwareId,
+            redirect_uri: OAUTH_V2.REDIRECT_URI,
+            response_type: 'code',
+            scope: OAUTH_V2.SCOPE,
+        }).toString();
+        return oauthFetch(jar, `${OAUTH_V2.AUTHORIZE_URL}?${params}`, {
+            headers: {
+                'User-Agent': OAUTH_V2.WEB_UA,
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                'Accept-Language': 'en-US,en;q=0.9',
+            },
+            follow: true,
+        });
+    }
+
+    async _oauthV2GetCsrf(jar) {
+        const res = await oauthFetch(jar, OAUTH_V2.SIGNIN_URL, {
+            headers: {
+                'User-Agent': OAUTH_V2.WEB_UA,
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                'Accept-Language': 'en-US,en;q=0.9',
+            },
+            follow: true,
+        });
+        if (res.status !== 200) return null;
+        const html = await res.text();
+        const m = html.match(/<script[^>]*id=["']oauth-args["'][^>]*>([\s\S]*?)<\/script>/i);
+        if (m) {
+            try { return JSON.parse(m[1].trim())['csrf-token']; } catch (e) { /* ignore */ }
+        }
+        return null;
+    }
+
+    async _oauthV2Signin(jar, email, password, csrf) {
+        const res = await oauthFetch(jar, OAUTH_V2.SIGNIN_URL, {
+            method: 'POST',
+            body: new URLSearchParams({username: email, password, 'csrf-token': csrf}).toString(),
+            headers: {
+                'User-Agent': OAUTH_V2.WEB_UA,
+                'Accept': '*/*',
+                'Content-Type': 'application/x-www-form-urlencoded',
+                'Origin': OAUTH_BASE_URL,
+                'Referer': OAUTH_V2.SIGNIN_URL,
+            },
+            follow: false,
+        });
+        // 412 (older) or 202 (current) => 2FA challenge issued; 3xx => signed in without 2FA.
+        if (res.status === 412 || res.status === 202) return '2fa';
+        if (res.status >= 300 && res.status < 400) return 'ok';
+        if (res.status === 200) {
+            try {
+                const j = JSON.parse(await res.text());
+                if (j.tsv_state || j.tsv_methods) return '2fa';
+            } catch (e) { /* ignore */ }
+            return 'ok';
+        }
+        return null;
+    }
+
+    async _oauthV2Verify2fa(jar, csrf, code) {
+        const res = await oauthFetch(jar, OAUTH_V2.TFA_VERIFY_URL, {
+            method: 'POST',
+            body: new URLSearchParams({'2fa_code': code, 'csrf-token': csrf, remember_me: 'false'}).toString(),
+            headers: {
+                'User-Agent': OAUTH_V2.WEB_UA,
+                'Accept': '*/*',
+                'Content-Type': 'application/x-www-form-urlencoded',
+                'Origin': OAUTH_BASE_URL,
+                'Referer': OAUTH_V2.SIGNIN_URL,
+            },
+            follow: false,
+        });
+        if (res.status === 200 || res.status === 201) {
+            try {
+                const j = JSON.parse(await res.text());
+                return j.status === 'auth-completed' || j.valid === true || (!j.error && !j.message);
+            } catch (e) { return true; }
+        }
+        return false;
+    }
+
+    async _oauthV2GetAuthCode(jar) {
+        const res = await oauthFetch(jar, OAUTH_V2.AUTHORIZE_URL, {
+            headers: {'User-Agent': OAUTH_V2.WEB_UA, 'Accept': '*/*', 'Referer': OAUTH_V2.SIGNIN_URL},
+            follow: false,
+        });
+        if (res.status >= 300 && res.status < 400) {
+            const loc = res.headers.get('location') || '';
+            try {
+                const code = new URL(loc).searchParams.get('code');
+                if (code) return code;
+            } catch (e) { /* ignore */ }
+        }
+        return null;
+    }
+
+    async _oauthV2Exchange(jar, code, codeVerifier, hardwareId) {
+        const body = new URLSearchParams({
+            app_brand: 'blink',
+            client_id: OAUTH_V2.CLIENT_ID,
+            code,
+            code_verifier: codeVerifier,
+            grant_type: 'authorization_code',
+            hardware_id: hardwareId,
+            redirect_uri: OAUTH_V2.REDIRECT_URI,
+            scope: OAUTH_V2.SCOPE,
+        }).toString();
+        const res = await oauthFetch(jar, OAUTH_V2.TOKEN_URL, {
+            method: 'POST',
+            body,
+            headers: {'User-Agent': OAUTH_V2.TOKEN_UA, 'Content-Type': 'application/x-www-form-urlencoded', 'Accept': '*/*'},
+        });
+        if (res.status === 200) return res.json();
+        const txt = await res.text().catch(() => '');
+        throw new Error(`Blink token exchange failed (${res.status}): ${txt.slice(0, 160)}`);
+    }
+
+    async _oauthV2Refresh(refreshToken) {
+        const hardwareId = this.auth?.clientUUID || this.auth?.hardwareId || DEFAULT_BLINK_CLIENT_UUID;
+        const body = new URLSearchParams({
+            grant_type: 'refresh_token',
+            refresh_token: refreshToken,
+            client_id: OAUTH_V2.CLIENT_ID,
+            scope: OAUTH_V2.SCOPE,
+            hardware_id: hardwareId,
+        }).toString();
+        const res = await fetch(OAUTH_V2.TOKEN_URL, {
+            method: 'POST',
+            body,
+            headers: {'User-Agent': OAUTH_V2.TOKEN_UA, 'Content-Type': 'application/x-www-form-urlencoded', 'Accept': '*/*'},
+        });
+        if (res.status === 200) return res.json();
+        let detail = `refresh failed (${res.status})`;
+        try { const j = await res.json(); detail = j.error_description || j.error || detail; } catch (e) { /* ignore */ }
+        return {message: `invalid_grant: ${detail}`};
+    }
+
+    // Full passwordless login. Returns the token response, or throws an Error carrying
+    // `.oauthState` when 2FA is required (caller persists it and calls completeOAuthV2TwoFactor).
+    async _oauthV2Login() {
+        const {verifier, challenge} = oauthGeneratePkce();
+        const hardwareId = this.auth?.clientUUID || this.auth?.hardwareId || DEFAULT_BLINK_CLIENT_UUID;
+        const jar = {};
+        await this._oauthV2Authorize(jar, hardwareId, challenge);
+        const csrf = await this._oauthV2GetCsrf(jar);
+        if (!csrf) throw new Error('Failed to obtain Blink sign-in CSRF token');
+        const status = await this._oauthV2Signin(jar, this.auth.email, this.auth.password, csrf);
+        if (status === '2fa') {
+            const err = new Error('Two-factor verification required. Check your phone or email for the PIN.');
+            err.code = 'TFA_REQUIRED';
+            err.oauthState = {jar, csrf, codeVerifier: verifier, hardwareId};
+            throw err;
+        }
+        if (status !== 'ok') throw new Error('Blink sign-in failed. Check your email and password.');
+        const code = await this._oauthV2GetAuthCode(jar);
+        if (!code) throw new Error('Failed to obtain Blink authorization code');
+        return this._oauthV2Exchange(jar, code, verifier, hardwareId);
+    }
+
+    // Complete a 2FA challenge using state captured by _oauthV2Login(). Reuses login()'s
+    // refresh path so all the post-login processing (tier_info, bundle, token persistence) runs.
+    async completeOAuthV2TwoFactor(state, pin, client = DEFAULT_CLIENT_OPTIONS, httpErrorAsError = true) {
+        if (!state || !state.jar || !state.csrf) throw new Error('Missing 2FA session; restart the login.');
+        const ok = await this._oauthV2Verify2fa(state.jar, state.csrf, pin);
+        if (!ok) throw new Error('Invalid 2FA code.');
+        const code = await this._oauthV2GetAuthCode(state.jar);
+        if (!code) throw new Error('Failed to obtain authorization code after 2FA');
+        const res = await this._oauthV2Exchange(state.jar, code, state.codeVerifier, state.hardwareId);
+        if (!res || !res.refresh_token) throw new Error('Token exchange after 2FA returned no tokens.');
+        this.refresh_token = res.refresh_token;
+        this.token = undefined;
+        return this.login(true, client, httpErrorAsError);
+    }
+
     async login(force = false, client = DEFAULT_CLIENT_OPTIONS, httpErrorAsError = true) {
         if (!force && this.token) return;
         
         if (force) this.token = undefined;
         
-        if (!this.auth?.email || !this.auth?.password) throw new Error('Email or Password is blank');
-
         client = Object.assign({}, DEFAULT_CLIENT_OPTIONS, client || {});
         this._clientOptions = client;
-        const data = {
-            username: this.auth.email,
-            client_id: 'android',
-            scope: 'client',
-            hardware_id: this.auth.clientUUID
-        };
 
         const storageBasePath = this.api?.user?.storagePath?.() ?? this.api?.user?.customStoragePath ?? null;
 
@@ -603,23 +846,23 @@ class BlinkAPI {
             }
         }
 
-        // Use the refresh token to request a new one, or the password and 2FA if we don't have one
-
-        if (this.refresh_token)
-        {
-            data['grant_type']    = 'refresh_token';
-            data['refresh_token'] = this.refresh_token;
+        // Obtain tokens: prefer refreshing an existing session (OAuth v2 refresh_token grant);
+        // otherwise run the OAuth v2 Authorization-Code + PKCE login. Blink retired the legacy
+        // grant_type=password. _oauthV2Login() throws err.oauthState when 2FA is required.
+        let res = null;
+        if (this.refresh_token) {
+            res = await this._oauthV2Refresh(this.refresh_token);
+            if (/unauthorized|invalid/i.test(res?.message)) {
+                this.refresh_token = undefined;
+                res = null;
+            }
         }
-        else
-        {
-            data['grant_type'] = 'password';
-            data['password']   = this.auth.password;
+        if (!res) {
+            if (!this.auth?.email || !this.auth?.password) throw new Error('Email or Password is blank');
+            res = await this._oauthV2Login();
         }
 
-        const response = await this.post('https://api.oauth.blink.com/oauth/token', data, false, httpErrorAsError,
-            { includeHeaders: true });
-        const res = response?.body ?? response;
-        const responseHeaders = response?.headers ?? null;
+        const responseHeaders = null;
         if (/unauthorized|invalid/i.test(res?.message)) {
             throw new Error(res.message);
         }
